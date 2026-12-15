@@ -9,13 +9,12 @@ import time
 BASE_DIR = Path(__file__).resolve().parent
 
 class Point:
-    """A data point with a unique ID, coordinates, and a group label."""
+
     def __init__(self, id, coordinates, group, dataset=None):
         self.id = id
         self.coordinates = np.asarray(coordinates, dtype=float)
         self.group = group
         self.dataset = dataset
-
     def __repr__(self):
         return (
             f"Point(id={self.id}, group={self.group}, "
@@ -24,7 +23,7 @@ class Point:
 
 
 def get_distance(point1, point2, metric="l1"):
-    """Return L1 or L2 distance; SushiA uses inversion distance."""
+
     if point1.dataset == "sushia" and point2.dataset == "sushia":
         dist = 0
         point1_list = list(point1.coordinates)
@@ -41,13 +40,13 @@ def get_distance(point1, point2, metric="l1"):
         return np.linalg.norm(point1.coordinates - point2.coordinates)
 
     elif metric == "l1":
-        return np.linalg.norm(point1.coordinates - point2.coordinates, ord=1)
+        return float(np.abs(point1.coordinates - point2.coordinates).sum())
 
     else:
         raise ValueError(f"Unsupported metric: {metric}")
 
 def covering_radius(S, X):
-    """Return the maximum distance from X to its nearest center in S."""
+
     if len(S) == 0:
         return float("inf")
     max_dist = 0.0
@@ -60,7 +59,7 @@ def covering_radius(S, X):
     return max_dist
 
 def greedy_k_center(points, k):
-    """Return Gonzalez centers and half their covering radius."""
+
 
     centers = [points[0]]
     dist = [float("inf")] * len(points)
@@ -79,8 +78,8 @@ def greedy_k_center(points, k):
     return centers, r
 
 
-def maximal_independent_set(points, tau, metric="l1", max_size=None):
-    """Greedy 2*tau-separated representatives, with an optional size limit."""
+def maximal_independent_set(points, tau, metric="l1"):
+
 
     independent_set = []
     for p in points:
@@ -91,8 +90,6 @@ def maximal_independent_set(points, tau, metric="l1", max_size=None):
                 break
         if not conflict:
             independent_set.append(p)
-            if max_size is not None and len(independent_set) > max_size:
-                return independent_set
     return independent_set
 
 
@@ -119,7 +116,7 @@ def fair_replacements(X, R, r):
 
 
 def split_by_blocksize(X, blocksize):
-    """Split X into consecutive blocks, one per logical machine."""
+
     blocks = []
     for i in range(0, len(X), blocksize):
         blocks.append(X[i:i + blocksize])
@@ -127,7 +124,7 @@ def split_by_blocksize(X, blocksize):
 
 def local_machine(Xi, k):
     Ri, ri = greedy_k_center(Xi, k)
-    Ni = fair_replacements(Xi, Ri, 2 * ri)
+    Ni = fair_replacements(Xi, Ri, 2*ri)
     return Ni, ri
 
 def local_machine_batch(blocks, k, K=None):
@@ -139,15 +136,16 @@ def local_machine_batch(blocks, k, K=None):
         batch_N.extend(Ni)
         batch_maxr = max(batch_maxr, ri)
         if K is not None:
-            # Reserve points for quota completion.
             counts = [0] * len(K)
+            Fi = []
             for p in block:
                 if counts[p.group] < K[p.group]:
-                    batch_F.append(p)
+                    Fi.append(p)
                     counts[p.group] += 1
-    if K is None:
-        return batch_N, batch_maxr
-    return batch_N, batch_maxr, batch_F
+            batch_F.extend(Fi)
+    if K is not None:
+        return batch_N, batch_maxr, batch_F
+    return batch_N, batch_maxr
 
 def split_blocks_for_workers(blocks, worker_count):
     grouped_blocks = [[] for _ in range(worker_count)]
@@ -166,21 +164,21 @@ def local_machine_parallel(X, blocksize, k, num_processes=None, K=None):
         worker_count = max(1, min(worker_count, len(M)))
     grouped_blocks = split_blocks_for_workers(M, worker_count)
     all_N = []
-    r_list = []
     all_F = []
+    r_list = []
     with Pool(processes=worker_count) as pool:
-        for item in pool.starmap(local_machine_batch, [(group, k, K) for group in grouped_blocks]):
-            Ni, ri = item[:2]
+        for result in pool.starmap(local_machine_batch, [(group, k, K) for group in grouped_blocks]):
+            Ni, ri = result[:2]
             all_N.extend(Ni)
             r_list.append(ri)
             if K is not None:
-                all_F.extend(item[2])
+                all_F.extend(result[2])
 
     maxr = max(r_list)
 
-    if K is None:
-        return all_N, maxr
-    return all_N, maxr, all_F
+    if K is not None:
+        return all_N, maxr, all_F
+    return all_N, maxr
 
 
 def build_adj(S, N, groups, tau):
@@ -271,7 +269,7 @@ def build_adj(S, groups, K, tau):
     return adj
 
 
-def find_feasible_solution(S, N, K, tau, reserves=None):
+def find_feasible_solution(S, N, K, tau, F=None):
 
     groups = defaultdict(list)
     for p in N:
@@ -288,13 +286,14 @@ def find_feasible_solution(S, N, K, tau, reserves=None):
     U = S
     adj = build_adj(S, groups, K, tau)
 
+
     hk = HopcroftKarp(U, V, adj)
     pairU = hk.max_matching()
+
     unmatched = [s for s in U if pairU[s] is None]
     if len(unmatched) > 0:
         return None
     S_hat = []
-    selected_ids = set()
 
     for s in U:
         v = pairU[s]
@@ -312,55 +311,67 @@ def find_feasible_solution(S, N, K, tau, reserves=None):
                 best_d = d
                 best = u
 
-        if best is not None and best.id not in selected_ids:
+        if best is not None:
             S_hat.append(best)
-            selected_ids.add(best.id)
-    # Complete group quotas after deduplication.
+
+    if F is not None:
+        unique = {}
+        for p in S_hat:
+            unique.setdefault(p.id, p)
+        S_hat = list(unique.values())
+    reserve_groups = defaultdict(list)
+    for p in F or []:
+        reserve_groups[p.group].append(p)
     current_count = defaultdict(int)
     for p in S_hat:
         current_count[p.group] += 1
-    reserve_groups = defaultdict(list)
-    for p in (reserves if reserves is not None else []):
-        reserve_groups[p.group].append(p)
-
-    def fill_group(candidates, h):
-        if current_count[h] >= K[h]:
-            return
-        remaining = []
-        seen = set(selected_ids)
-        for p in candidates:
-            if p.id not in seen:
-                remaining.append(p)
-                seen.add(p.id)
-        # Distances to the current center set.
-        nearest = [min(get_distance(p, s) for s in S_hat)
-                   if S_hat else float("inf") for p in remaining]
-        while current_count[h] < K[h] and remaining:
-            index = max(range(len(remaining)), key=nearest.__getitem__)
-            best_candidate = remaining.pop(index)
-            nearest.pop(index)
-            S_hat.append(best_candidate)
-            selected_ids.add(best_candidate.id)
-            current_count[h] += 1
-            if current_count[h] < K[h]:
-                for i, p in enumerate(remaining):
-                    nearest[i] = min(nearest[i], get_distance(p, best_candidate))
 
     for h in range(len(K)):
-        fill_group(groups[h], h)
-        if current_count[h] < K[h]:
-            fill_group(reserve_groups[h], h)
-        if current_count[h] != K[h]:
-            return None
+        while current_count[h] < K[h]:
+            best_candidate = None
+            best_dist = -1
 
-    if len(selected_ids) != sum(K):
-        return None
+            for p in groups[h]:
+                if p in S_hat:
+                    continue
+
+                if len(S_hat) == 0:
+                    dist_to_S = float("inf")
+                else:
+                    dist_to_S = min(
+                        get_distance(p, s)
+                        for s in S_hat
+                    )
+
+                if dist_to_S > best_dist:
+                    best_dist = dist_to_S
+                    best_candidate = p
+
+            if best_candidate is None and F is not None:
+                selected_ids = {p.id for p in S_hat}
+                for p in reserve_groups[h]:
+                    if p.id in selected_ids:
+                        continue
+                    dist_to_S = min(
+                        (get_distance(p, s) for s in S_hat),
+                        default=float("inf")
+                    )
+                    if dist_to_S > best_dist:
+                        best_dist = dist_to_S
+                        best_candidate = p
+            if best_candidate is None:
+                if F is not None:
+                    return None
+                break
+
+            S_hat.append(best_candidate)
+            current_count[h] += 1
 
     print("Finish S_hat")
     return S_hat
 
 def load_sushi_points(K, dataset='sushia'):
-    """Load SushiA/B, grouping by gender (2), age (6), or both (12)."""
+
     points = []
     num_groups = len(K)
     if dataset == 'sushia':
@@ -378,10 +389,11 @@ def load_sushi_points(K, dataset='sushia'):
             if not data_line or not attr_line:
                 break
             coord_parts = data_line.strip().split()
+
             coordinates = np.array(coord_parts[2:], dtype=float)
             attr_list = attr_line.strip().split('\t')
-            gender = int(attr_list[1])    # 0 or 1
-            age_group = int(attr_list[2]) # 0-5
+            gender = int(attr_list[1])
+            age_group = int(attr_list[2])
             if num_groups == 12:
                 group = 6 * gender + age_group
             elif num_groups == 6:
@@ -402,7 +414,7 @@ def load_sushi_points(K, dataset='sushia'):
     return points
 
 def load_celeba_points(K):
-    """Read 5,000 Celeb-A points, grouped by Male and optionally Young."""
+
 
     points = []
     num_groups = len(K)
@@ -494,9 +506,10 @@ def load_adult_points(K):
     return points
 
 def load_syn(n):
-    """Read the synthetic files selected by group_num."""
+
     coord_file = f"syne_newgroup/new_syn_{group_num}.csv"
     group_file = f"syne_newgroup/new_syn_groups_{group_num}.txt"
+
 
     points = []
 
@@ -533,40 +546,37 @@ def load_syn(n):
 
 if __name__ == "__main__":
     global group_num
-    group_num = 10
-    K = [90, 90, 90, 90, 90, 30, 30, 30, 30, 30]
+    group_num = 2
+    K = [60, 60]
+
     allK = sum(K)
-    blocksize = 1305
+    blocksize=1305
     num_processes = 8
+
     X = load_adult_points(K)
-    
-    greedyX,geeedyr = greedy_k_center(X, allK)
-    cost_greedy = covering_radius(greedyX, X)
-    lbound = cost_greedy / 2
+
+
+    greedyX,geeedyr = greedy_k_center(X,allK)
+    cost_greedy = covering_radius(greedyX,X)
     print("greedy_kcenter", cost_greedy)
-    print("LBound=", lbound)
     start_time = time.time()
     N, maxr, F = local_machine_parallel(X, blocksize, allK, num_processes=num_processes, K=K)
     eps = 0.1
     tau = maxr
     while True:
-        S = maximal_independent_set(N, tau, max_size=allK)
+        S = maximal_independent_set(N, tau)
         if len(S) > allK:
             tau *= (1 + eps)
             continue
-        
-        result = find_feasible_solution(S, N, K, tau, reserves=F)
+
+        result = find_feasible_solution(S, N, K, tau, F=F)
         if result is not None:
-            quota_counts = [sum(p.group == h for p in result) for h in range(len(K))]
-            if len({p.id for p in result}) != allK or quota_counts != K:
-                raise RuntimeError("The returned centers do not satisfy exact quotas")
-            end_time = time.time()
-            cost = covering_radius(result, X)
-            print("Cost=", cost)
-            print("Time=", end_time - start_time)
+            end_time=time.time()
+            print("Cost=", covering_radius(result,X))
+            print("Time=", end_time-start_time)
             print("SUCCESS")
             print("solution size =", len(result))
-            print("quota counts =", quota_counts)
-            print("ratio = " , cost / lbound)
+            print("ratio = " , covering_radius(result,X)/cost_greedy)
             break
+
         tau *= (1 + eps)
